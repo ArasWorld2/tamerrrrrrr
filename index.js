@@ -44,7 +44,7 @@ if (!DISCORD_TOKEN || !BOOKINGS_CHANNEL_ID || !GUILD_ID || !BLOXLINK_API_KEY) {
 }
 
 // ---------------------------------------------------------------- style
-const GOLD = 0xC9A45C;
+const GOLD = 0xD48E77;
 const CHARCOAL = 0x1C1F26;
 const ROSE = 0xB3261E;
 const STONE = 0x8A8F98;
