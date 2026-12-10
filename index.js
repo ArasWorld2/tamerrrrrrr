@@ -331,7 +331,13 @@ async function sendToGame(request) {
   const put = await fetch(`${base}/data-stores/TKPrivateJets_bot/entries?id=${key}`, {
     method: 'POST', headers, body: JSON.stringify({ value: { ...request, status: 'pending', t: Math.floor(Date.now() / 1000) } }),
   });
-  if (!put.ok) throw new Error(`DataStore ${put.status}: ${(await put.text()).slice(0, 200)}`);
+  if (!put.ok) {
+    const body = (await put.text()).slice(0, 300);
+    const hint = put.status === 401 ? ' (ROBLOX_API_KEY is wrong, expired or deleted)'
+      : put.status === 403 ? ` (the API key isn't allowed to write data stores in universe ${UNIVERSE_ID}: check UNIVERSE_ID is 10774405106 and the key has universe-datastores create + update + read for Turkish Virtual Hub)`
+        : '';
+    throw new Error(`Roblox DataStore write failed ${put.status}: ${body}${hint}`);
+  }
   // wake the Hub servers (if none is running, the next one to start picks the request up)
   await fetch(`${base}:publishMessage`, { method: 'POST', headers, body: JSON.stringify({ topic: 'TKPrivateJetsBot', message: key }) }).catch(() => {});
   return key;
@@ -534,6 +540,61 @@ function amsToUtc(y, mo, d, h) {
   const guess = Date.UTC(y, mo - 1, d, h, 0) / 1000 - 3600;
   return Date.UTC(y, mo - 1, d, h, 0) / 1000 - amsOffset(guess);
 }
+// Guests type the departure in their own time zone (picked from this list); the confirmation then shows it with a
+// Discord timestamp, which every reader sees in their own local time. The opening hours themselves are kept in the
+// Hub's schedule internally and are only ever shown as Discord timestamps.
+const ZONES = [
+  ['UTC', 'UTC / GMT'],
+  ['Europe/Istanbul', 'Turkey (Istanbul, Ankara)'],
+  ['Europe/London', 'UK, Ireland, Portugal (London)'],
+  ['Europe/Berlin', 'Central Europe (Berlin, Paris, Rome, Madrid)'],
+  ['Europe/Athens', 'Eastern Europe (Athens, Bucharest, Kyiv)'],
+  ['Africa/Cairo', 'Egypt (Cairo)'],
+  ['Africa/Johannesburg', 'South Africa (Johannesburg)'],
+  ['Europe/Moscow', 'Moscow, Kazan'],
+  ['Asia/Dubai', 'Gulf (Dubai, Abu Dhabi)'],
+  ['Asia/Karachi', 'Pakistan (Karachi)'],
+  ['Asia/Kolkata', 'India (Delhi, Mumbai)'],
+  ['Asia/Bangkok', 'Bangkok, Jakarta, Hanoi'],
+  ['Asia/Hong_Kong', 'Hong Kong, China, Singapore, Philippines'],
+  ['Asia/Tokyo', 'Japan, Korea'],
+  ['Australia/Perth', 'Australia West (Perth)'],
+  ['Australia/Sydney', 'Australia East (Sydney, Melbourne)'],
+  ['Pacific/Auckland', 'New Zealand'],
+  ['America/Sao_Paulo', 'Brazil (Sao Paulo)'],
+  ['America/Argentina/Buenos_Aires', 'Argentina (Buenos Aires)'],
+  ['America/Halifax', 'Canada Atlantic (Halifax)'],
+  ['America/New_York', 'US & Canada Eastern (New York, Toronto)'],
+  ['America/Chicago', 'US & Canada Central (Chicago), Mexico City'],
+  ['America/Denver', 'US & Canada Mountain (Denver)'],
+  ['America/Los_Angeles', 'US & Canada Pacific (Los Angeles, Vancouver)'],
+  ['Pacific/Honolulu', 'Hawaii'],
+];
+// seconds east of UTC for a time zone at unix time t
+function zoneOffset(t, zone) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23',
+    year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })
+    .formatToParts(new Date(t * 1000)).map((x) => [x.type, x.value]));
+  const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second) / 1000;
+  return asUtc - t;
+}
+// a wall-clock date and hour in a time zone -> unix time
+function zoneToUtc(y, mo, d, h, zone) {
+  const wall = Date.UTC(y, mo - 1, d, h, 0) / 1000;
+  let t = wall - zoneOffset(wall, zone);
+  t = wall - zoneOffset(t, zone); // second pass settles daylight-saving changes
+  return t;
+}
+// that day's departure window as Discord timestamps (shown in each reader's own time)
+function windowText(t) {
+  const a = new Date((t + amsOffset(t)) * 1000);
+  const y = a.getUTCFullYear(); const mo = a.getUTCMonth() + 1; const d = a.getUTCDate();
+  const wd = a.getUTCDay(); const weekend = wd === 0 || wd === 6;
+  const open = amsToUtc(y, mo, d, weekend ? RULES.weekendFrom : RULES.weekdayFrom);
+  const close = amsToUtc(y, mo, d, 24 + RULES.until);
+  return `<t:${open}:t> to <t:${close}:t>`;
+}
+
 function slotProblem(t) {
   const a = new Date((t + amsOffset(t)) * 1000);
   const h = a.getUTCHours(); const wd = a.getUTCDay(); // 0 Sunday, 6 Saturday
@@ -541,8 +602,9 @@ function slotProblem(t) {
   const from = weekend ? RULES.weekendFrom : RULES.weekdayFrom;
   if (a.getUTCMinutes() !== 0) return 'Departures are on the hour.';
   if (h >= from || h <= RULES.until) return null;
-  return `Departures run from ${String(RULES.weekdayFrom).padStart(2, '0')}:00 to 01:00 on weekdays and from `
-    + `${String(RULES.weekendFrom).padStart(2, '0')}:00 to 01:00 at weekends (Amsterdam time).`;
+  // shown with Discord timestamps, so every guest sees the opening hours in their own time
+  return `That time is outside the departure hours. On that day departures run from ${windowText(t)} (your time). `
+    + 'Weekends open earlier than weekdays.';
 }
 
 function fleetEmbed() {
@@ -582,9 +644,10 @@ async function handleBook(i, robloxId) {
   const tm = /^(\d{1,2})(?::00)?$/.exec((i.options.getString('time') || '').trim());
   if (!a || !ap) return i.editReply('Please pick the aircraft and airport from the list.');
   if (!dm) return i.editReply('Write the date as YYYY-MM-DD, for example 2026-12-20.');
-  if (!tm || +tm[1] > 23) return i.editReply('Write the time as a full hour in Amsterdam time, for example 18:00.');
+  if (!tm || +tm[1] > 23) return i.editReply('Write the time as a full hour, for example 18:00.');
+  const zone = ZONES.find((z) => z[0] === i.options.getString('timezone'))?.[0] || 'UTC';
   if (pax < 1 || pax > a.cap) return i.editReply(`The ${a.name} takes 1 to ${a.cap} passengers.`);
-  const at = amsToUtc(+dm[1], +dm[2], +dm[3], +tm[1]);
+  const at = zoneToUtc(+dm[1], +dm[2], +dm[3], +tm[1], zone);
   const now = Math.floor(Date.now() / 1000);
   const slot = slotProblem(at);
   if (slot) return i.editReply(slot);
@@ -599,7 +662,7 @@ async function handleBook(i, robloxId) {
       { name: 'Aircraft', value: a.name, inline: true },
       { name: 'Passengers', value: String(pax), inline: true },
       { name: 'From', value: ap.name, inline: false },
-      { name: 'Departure', value: `<t:${at}:F> (<t:${at}:R>)`, inline: false },
+      { name: 'Departure', value: `<t:${at}:F> (<t:${at}:R>)\nShown in your own time. If this isn't the time you meant, press *Change something*.`, inline: false },
       { name: 'Price', value: `${rs(priceFor(a, pax))}, or included with Corporate Club. Nothing is charged until a Flight Manager accepts.`, inline: false },
     )
     .setFooter({ text: SIGN_OFF, iconURL: BRAND_ICON || undefined });
@@ -630,7 +693,8 @@ async function handleBookButton(i) {
     if (res) return i.editReply({ content: `Your request couldn't be sent: ${res.msg || 'please try again'}. Run \`/charter book\` again with a change, or book in the Hub.` });
     return i.editReply({ content: 'Your request has been sent to the Hub. You will receive a message with your flight number as soon as it is registered.' });
   } catch (err) {
-    console.error(err);
+    console.error('[book] could not send to the Hub:', err.message);
+    staffLog(`A guest's Discord booking couldn't be sent to the Hub: ${err.message}`.slice(0, 1900)).catch(() => {});
     return i.followUp({ content: 'We could not reach the Hub right now. Please try again in a minute, or book under **Private Jets** in the Hub.', flags: MessageFlags.Ephemeral });
   }
 }
@@ -665,7 +729,9 @@ const charterCommand = new SlashCommandBuilder()
     .addStringOption((o) => o.setName('aircraft').setDescription('Aircraft').setRequired(true).addChoices(...FLEET.map((a) => ({ name: a.name, value: a.id }))))
     .addStringOption((o) => o.setName('from').setDescription('Departure airport').setRequired(true).addChoices(...AIRPORTS.slice(0, 25).map((x) => ({ name: x.name.slice(0, 100), value: x.code }))))
     .addStringOption((o) => o.setName('date').setDescription('Date, YYYY-MM-DD').setRequired(true))
-    .addStringOption((o) => o.setName('time').setDescription('Departure time in Amsterdam time, full hour, e.g. 18:00').setRequired(true))
+    .addStringOption((o) => o.setName('time').setDescription('Departure time, full hour, e.g. 18:00').setRequired(true))
+    .addStringOption((o) => o.setName('timezone').setDescription('The time zone of the time you typed').setRequired(true)
+      .addChoices(...ZONES.map(([value, name]) => ({ name, value }))))
     .addIntegerOption((o) => o.setName('passengers').setDescription('Passengers including you').setRequired(true).setMinValue(1).setMaxValue(80))
     .addStringOption((o) => o.setName('guests').setDescription('Guest Roblox usernames, separated by commas (optional)').setRequired(false)))
   .addSubcommand((c) => c.setName('accept').setDescription('Accept the alternative a Flight Manager proposed')
