@@ -28,7 +28,9 @@ const {
   // Staff controls (Accept / Decline / ... buttons). Leave ROBLOX_API_KEY empty to turn them off.
   ROBLOX_API_KEY = '',      // Open Cloud key: DataStore write (TKPrivateJets_bot) + Messaging Service publish
   UNIVERSE_ID = '10774405106',
-  STAFF_ROLE_ID = '',       // optional: only members with this Discord role see the buttons work
+  // Staff roles (comma-separated). Only members with one of these roles can use the staff buttons, their forms and
+  // /charterstaff lookup. Defaults to the two Flight Manager roles; it is never open to everyone.
+  STAFF_ROLE_ID = '1076560078146125974,1458594210084032554',
 } = process.env;
 const STAFF_CONTROLS = Boolean(ROBLOX_API_KEY);
 const list = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -36,7 +38,14 @@ const CHANNELS = list(BOOKINGS_CHANNEL_ID);
 const GUILDS = list(GUILD_ID);
 const BLOX_KEYS = list(BLOXLINK_API_KEY);
 const LOG_CHANNELS = list(LOG_CHANNEL_ID);
-const STAFF_ROLES = list(STAFF_ROLE_ID);
+const STAFF_ROLES = list(STAFF_ROLE_ID).length ? list(STAFF_ROLE_ID) : ['1076560078146125974', '1458594210084032554'];
+// true only for a member of one of our servers who has a staff role (never in DMs, never for everyone)
+function isStaff(i) {
+  if (!i.inGuild() || !GUILDS.includes(i.guildId)) return false;
+  const roles = i.member?.roles;
+  const has = (r) => (roles?.cache ? roles.cache.has(r) : Array.isArray(roles) && roles.includes(r));
+  return STAFF_ROLES.some(has);
+}
 const bloxKey = (n) => BLOX_KEYS[n] ?? BLOX_KEYS[0];
 
 if (!DISCORD_TOKEN || !BOOKINGS_CHANNEL_ID || !GUILD_ID || !BLOXLINK_API_KEY) {
@@ -45,7 +54,7 @@ if (!DISCORD_TOKEN || !BOOKINGS_CHANNEL_ID || !GUILD_ID || !BLOXLINK_API_KEY) {
 }
 
 // ---------------------------------------------------------------- style
-const GOLD = 0xD48E77;
+const GOLD = 0xD4957E;
 const CHARCOAL = 0x1C1F26;
 const ROSE = 0xB3261E;
 const GREEN = 0x2EAA62; // paid / confirmed
@@ -351,7 +360,7 @@ function parseUtc(text) {
 
 async function handleButton(i) {
   const [, action, bookingId] = i.customId.split(':');
-  if (STAFF_ROLES.length && !STAFF_ROLES.some((r) => i.member?.roles?.cache?.has(r))) {
+  if (!isStaff(i)) {
     return i.reply({ content: 'Only Flight Managers can do that.', flags: MessageFlags.Ephemeral });
   }
   if (action === 'offer' || action === 'decline' || action === 'cancel' || action === 'accept') {
@@ -396,6 +405,9 @@ async function submit(i, action, bookingId, opts) {
 
 async function handleModal(i) {
   const [, action, bookingId] = i.customId.split(':');
+  if (!isStaff(i)) {
+    return i.reply({ content: 'Only Flight Managers can do that.', flags: MessageFlags.Ephemeral });
+  }
   const get = (id) => { try { return i.fields.getTextInputValue(id); } catch { return ''; } };
   const opts = { note: get('note') };
   if (action === 'offer') {
@@ -646,8 +658,6 @@ const charterCommand = new SlashCommandBuilder()
   .setIntegrationTypes(ApplicationIntegrationType.GuildInstall)
   .addSubcommand((c) => c.setName('status').setDescription('See your charters and where each one stands'))
   .addSubcommand((c) => c.setName('fleet').setDescription('Every aircraft with seats and prices'))
-  .addSubcommand((c) => c.setName('lookup').setDescription('Staff: look up a charter and its history')
-    .addStringOption((o) => o.setName('search').setDescription('Flight number, guest name or Roblox user ID').setRequired(true)))
   .addSubcommand((c) => c.setName('quote').setDescription('The exact price for an aircraft and number of passengers')
     .addStringOption((o) => o.setName('aircraft').setDescription('Aircraft').setRequired(true).addChoices(...FLEET.map((a) => ({ name: a.name, value: a.id }))))
     .addIntegerOption((o) => o.setName('passengers').setDescription('Passengers including you').setRequired(true).setMinValue(1).setMaxValue(80)))
@@ -664,6 +674,17 @@ const charterCommand = new SlashCommandBuilder()
     .addStringOption((o) => o.setName('flight').setDescription('Flight number, e.g. TK8001').setRequired(true).setAutocomplete(true)))
   .addSubcommand((c) => c.setName('cancel').setDescription('Cancel one of your charters')
     .addStringOption((o) => o.setName('flight').setDescription('Flight number, e.g. TK8001').setRequired(true).setAutocomplete(true)));
+
+// staff-only command, separate from /charter so guests never see it: Discord hides it from everyone except
+// admins (default permissions 0). In each server: Server Settings > Integrations > TK Private Concierge >
+// /charterstaff > add the Flight Manager roles. The bot also checks the staff roles itself (isStaff).
+const staffCommand = new SlashCommandBuilder()
+  .setName('charterstaff').setDescription('Staff tools for private jet charters')
+  .setContexts(InteractionContextType.Guild)
+  .setIntegrationTypes(ApplicationIntegrationType.GuildInstall)
+  .setDefaultMemberPermissions(0n)
+  .addSubcommand((c) => c.setName('lookup').setDescription('Look up a charter and its history')
+    .addStringOption((o) => o.setName('search').setDescription('Flight number, guest name or Roblox user ID').setRequired(true)));
 
 const mine = (robloxId) => Object.values(charters)
   .filter((c) => String(c.robloxId) === String(robloxId))
@@ -720,7 +741,6 @@ async function handleCharter(i) {
   const sub = i.options.getSubcommand();
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   if (sub === 'fleet') return i.editReply({ embeds: [fleetEmbed()] });
-  if (sub === 'lookup') return handleLookup(i);
   if (sub === 'quote') {
     const a = FLEET.find((x) => x.id === i.options.getString('aircraft'));
     const pax = i.options.getInteger('passengers');
@@ -997,7 +1017,7 @@ async function checkReport() {
 
 // ---------------------------------------------------------------- staff lookup
 async function handleLookup(i) {
-  if (!i.inGuild() || (STAFF_ROLES.length && !STAFF_ROLES.some((r) => i.member?.roles?.cache?.has(r)))) {
+  if (!isStaff(i)) {
     return i.editReply('Only Flight Managers can look up charters.');
   }
   const q = String(i.options.getString('search') || '').trim().toUpperCase();
@@ -1085,7 +1105,7 @@ async function mirror(message) {
 // ---------------------------------------------------------------- tidy up cancelled bookings
 // When a booking is cancelled, every post about it (the Roblox posts, the copies in the other servers, the staff
 // line and the paid notice) is removed from the bookings channels, so only live requests stay there.
-// Needs "Manage Messages" in the bookings channels (to remove the webhook's posts). /charter lookup keeps the history.
+// Needs "Manage Messages" in the bookings channels (to remove the webhook's posts). /charterstaff lookup keeps the history.
 const CLEANUP_ON = list(process.env.CLEANUP_ON ?? 'cancelled');
 async function cleanupBooking(f) {
   if (!f.bookingId || !CLEANUP_ON.includes(f.event)) return;
@@ -1152,8 +1172,8 @@ async function handle(message) {
 client.once('ready', async () => {
   console.log(`TK Private Concierge is online as ${client.user.tag}`);
   // register /charter (works in the servers and in DMs with the bot)
-  await client.application.commands.set([charterCommand.toJSON()])
-    .then(() => console.log('Slash command /charter registered'))
+  await client.application.commands.set([charterCommand.toJSON(), staffCommand.toJSON()])
+    .then(() => console.log('Slash commands /charter and /charterstaff registered'))
     .catch((err) => console.error('Could not register /charter (re-invite the bot with the applications.commands scope):', err.message));
   setInterval(() => {
     checkReminders().catch((err) => console.error(err));
@@ -1178,6 +1198,9 @@ client.once('ready', async () => {
 client.on('messageCreate', (m) => { handle(m).catch((err) => console.error(err)); });
 client.on('interactionCreate', (i) => {
   if (i.isChatInputCommand() && i.commandName === 'charter') return handleCharter(i).catch((err) => console.error(err));
+  if (i.isChatInputCommand() && i.commandName === 'charterstaff') {
+    return i.deferReply({ flags: MessageFlags.Ephemeral }).then(() => handleLookup(i)).catch((err) => console.error(err));
+  }
   if (i.isAutocomplete() && i.commandName === 'charter') return handleAutocomplete(i).catch(() => {});
   if (i.isButton() && i.customId.startsWith('pjg:')) return handleGuestButton(i).catch((err) => console.error(err));
   if (i.isButton() && i.customId.startsWith('pjb:')) return handleBookButton(i).catch((err) => console.error(err));
